@@ -1,0 +1,494 @@
+import os
+import re
+import secrets
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+import json
+from datetime import datetime, timezone
+
+from flask import Flask, g, jsonify, render_template_string, request, redirect, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+# ================== الإعدادات ==================
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("KH_DB", os.path.join(BASE, "khidmati.db"))
+SITE = "خدمتي"
+SITE_URL = os.environ.get("KH_SITE_URL", "").rstrip("/")
+GENERAL_ROOM = "general"
+MAX_MSG_LEN = 500
+MAX_NICK_LEN = 20
+
+# مفاتيح جوجل - هتحطهم في Render بعد كده
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+GOOGLE_REDIRECT = os.environ.get("GOOGLE_REDIRECT_URI", "")
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "khidmati-secret-change-me-12345")
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+
+# ================== قاعدة البيانات ==================
+def get_db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+@app.teardown_appcontext
+def close_db(_exc):
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS rooms (
+            code TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS users (
+            email TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            picture TEXT,
+            created_at TEXT NOT NULL,
+            last_login TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room TEXT NOT NULL,
+            nick TEXT NOT NULL,
+            email TEXT,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_room_id ON messages(room, id);
+        CREATE INDEX IF NOT EXISTS idx_email ON messages(email);
+    """)
+    # ترقية قاعدة قديمة: لو عمود email مش موجود، ضيفه من غير ما نمسح الرسايل
+    try:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(messages)").fetchall()]
+        if "email" not in cols:
+            con.execute("ALTER TABLE messages ADD COLUMN email TEXT")
+            con.commit()
+    except Exception:
+        pass
+    con.execute("INSERT OR IGNORE INTO rooms (code, created_at) VALUES (?, ?)",
+                (GENERAL_ROOM, now_iso()))
+    con.commit()
+    con.close()
+
+# ================== أدوات مساعدة ==================
+_hits = {}
+
+def rate_ok(key, limit=20, window=60):
+    now = time.time()
+    arr = [t for t in _hits.get(key, []) if now - t < window]
+    if len(arr) >= limit:
+        _hits[key] = arr
+        return False
+    arr.append(now)
+    _hits[key] = arr
+    return True
+
+def clean(value, max_len):
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:max_len]
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+def client_ip():
+    return request.remote_addr or "unknown"
+
+def room_exists(code):
+    return get_db().execute("SELECT 1 FROM rooms WHERE code=?", (code,)).fetchone() is not None
+
+def google_enabled():
+    return bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
+
+def get_redirect_uri():
+    if GOOGLE_REDIRECT:
+        return GOOGLE_REDIRECT
+    base = SITE_URL or request.url_root.rstrip("/")
+    return base + "/login/callback"
+
+# ================== دخول جوجل ==================
+@app.route("/login/google")
+def login_google():
+    if not google_enabled():
+        return "لسه مظبطناش مفاتيح جوجل، ادخل بالاسم مؤقتا. <a href='/'>ارجع</a>", 400
+    params = {
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": get_redirect_uri(),
+        "response_type": "code",
+        "scope": "openid email profile",
+        "access_type": "online",
+        "prompt": "select_account",
+    }
+    url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
+    return redirect(url)
+
+@app.route("/login/callback")
+def google_callback():
+    code = request.args.get("code")
+    if not code:
+        return redirect("/")
+    try:
+        data = urllib.parse.urlencode({
+            "code": code,
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "redirect_uri": get_redirect_uri(),
+            "grant_type": "authorization_code",
+        }).encode()
+        req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            token_data = json.loads(r.read().decode())
+        access_token = token_data.get("access_token")
+        if not access_token:
+            return redirect("/?error=google")
+        req2 = urllib.request.Request("https://www.googleapis.com/oauth2/v3/userinfo", headers={"Authorization": f"Bearer {access_token}"})
+        with urllib.request.urlopen(req2, timeout=10) as r:
+            info = json.loads(r.read().decode())
+    except Exception:
+        return redirect("/?error=google")
+    email = info.get("email", "")
+    if not email:
+        return redirect("/?error=google")
+    name = info.get("name", email.split("@")[0])[:20]
+    picture = info.get("picture", "")
+    db = get_db()
+    db.execute("INSERT INTO users (email, name, picture, created_at, last_login) VALUES (?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET name=excluded.name, picture=excluded.picture, last_login=excluded.last_login",
+               (email, name, picture, now_iso(), now_iso()))
+    db.commit()
+    session["user_email"] = email
+    session["user_name"] = name
+    session["user_pic"] = picture
+    return redirect("/")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/")
+
+@app.route("/api/me")
+def me():
+    if "user_email" in session:
+        return jsonify(logged=True, email=session["user_email"], name=session["user_name"], pic=session.get("user_pic",""))
+    return jsonify(logged=False)
+
+# ================== الصفحة الرئيسية ==================
+HOME_HTML = """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ site }} | شات وأدوات مجانية</title>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f7f5ef;--surface:#fff;--ink:#14213d;--muted:#5b6578;--line:#e6dfd0;--teal:#0f766e;--coral:#e8572a}
+:root[data-theme="dark"]{--bg:#0e1a1f;--surface:#15262d;--ink:#eef4f2;--muted:#a6b9b6;--line:#2a434c;--teal:#2db8a8;--coral:#ff8a5b}
+*{box-sizing:border-box}
+body{margin:0;font-family:"Cairo",system-ui,sans-serif;background:var(--bg);color:var(--ink);line-height:1.7}
+header{background:var(--surface);border-bottom:1px solid var(--line);padding:14px 18px;display:flex;justify-content:space-between;align-items:center}
+.brand{font-weight:800;font-size:1.2rem;color:var(--ink);text-decoration:none}
+main{max-width:900px;margin:24px auto;padding:0 14px 60px}
+h1{font-size:1.5rem;margin:0 0 4px}
+.muted{color:var(--muted)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:18px;margin-top:16px}
+.tabs{display:flex;gap:8px;margin-top:16px;flex-wrap:wrap}
+.btn{padding:10px 18px;border-radius:12px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;font-weight:700;cursor:pointer;text-decoration:none;display:inline-block}
+.btn.primary{background:var(--teal);color:#fff;border-color:var(--teal)}
+.btn.google{background:#fff;color:#14213d;border-color:#dadce0}
+.btn[aria-selected="true"]{background:var(--ink);color:var(--bg)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+input{font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+.row input[type=text]{flex:1;min-width:140px}
+#messages{height:420px;overflow-y:auto;background:var(--bg);border-radius:12px;padding:12px;margin-top:12px;border:1px solid var(--line)}
+.msg{margin-bottom:10px}
+.msg b{color:var(--teal)}
+.msg small{color:var(--muted);margin-inline-start:6px}
+.msg.me b{color:var(--coral)}
+.msg p{margin:2px 0 0;white-space:pre-wrap;word-break:break-word}
+.msg img{width:24px;height:24px;border-radius:50%;vertical-align:middle;margin-left:6px}
+.status{min-height:1.4em;font-weight:600;margin-top:8px}
+.status.err{color:#b42318}.status.ok{color:#067647}
+.code{font-size:1.4rem;font-weight:800;letter-spacing:3px;color:var(--teal)}
+.hidden{display:none!important}
+footer{text-align:center;color:var(--muted);font-size:.9rem;padding:20px}
+.userbox{display:flex;gap:8px;align-items:center}
+.userbox img{width:32px;height:32px;border-radius:50%}
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="/">{{ site }}</a>
+  <div style="display:flex;gap:8px;align-items:center">
+    <span id="userBox" class="userbox"></span>
+    <button class="btn" id="themeBtn">🌙</button>
+  </div>
+</header>
+<main>
+  <h1>الشات</h1>
+  <p class="muted">ادخل بجوجل أو اكتب اسمك. الرسايل محفوظة ومبتتمسحش.</p>
+  <div class="card" id="loginCard">
+    <div class="row">
+      {% if google_on %}
+      <a class="btn google" href="/login/google">🔵 دخول بجوجل</a>
+      <span class="muted">أو</span>
+      {% endif %}
+      <input type="text" id="nick" maxlength="{{ nick_len }}" placeholder="اسمك في الشات">
+      <button class="btn" id="saveNick">حفظ الاسم</button>
+    </div>
+    <div id="loginNote" class="muted" style="margin-top:8px;font-size:.9rem">{% if not google_on %}دخول جوجل هيتفعّل أول ما نحط مفاتيح جوجل في السيرفر.{% endif %}</div>
+  </div>
+  <div class="tabs" role="tablist">
+    <button class="btn" role="tab" id="tabGeneral" aria-selected="true">الشات الجماعي</button>
+    <button class="btn" role="tab" id="tabPrivate" aria-selected="false">شات خاص</button>
+  </div>
+  <section class="card" id="privatePanel" hidden>
+    <div class="row">
+      <button class="btn primary" id="createRoom">إنشاء غرفة خاصة</button>
+      <input type="text" id="joinCode" maxlength="6" placeholder="كود الغرفة" style="text-transform:uppercase">
+      <button class="btn" id="joinRoom">دخول</button>
+    </div>
+    <div id="roomInfo" class="hidden" style="margin-top:12px">
+      <div class="muted">كود الغرفة:</div>
+      <div class="code" id="roomCode"></div>
+    </div>
+  </section>
+  <section class="card">
+    <div id="chatTitle" class="muted" style="margin-top:10px">الشات الجماعي</div>
+    <div id="messages" aria-live="polite"></div>
+    <div class="row">
+      <input type="text" id="text" maxlength="{{ msg_len }}" placeholder="اكتب رسالتك..." autocomplete="off">
+      <button class="btn primary" id="send">إرسال</button>
+    </div>
+    <div class="status" id="status" role="status"></div>
+  </section>
+</main>
+<footer>© 2026 {{ site }} - الرسايل محفوظة</footer>
+<script>
+"use strict";
+const GENERAL = "{{ general }}";
+const POLL_MS = 3000;
+const $ = s => document.querySelector(s);
+let room = GENERAL;
+let lastId = 0;
+let timer = null;
+let loggedUser = null;
+function setStatus(text, ok) {
+  const el = $("#status");
+  el.textContent = text;
+  el.className = "status " + (ok ? "ok" : "err");
+}
+async function api(url, body) {
+  const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  const r = await fetch(url, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "حدث خطأ، حاول تاني");
+  return data;
+}
+function renderMessages(list, reset) {
+  const box = $("#messages");
+  if (reset) { box.textContent = ""; lastId = 0; }
+  const myNick = localStorage.getItem("kh_nick") || loggedUser || "";
+  list.forEach(m => {
+    const div = document.createElement("div");
+    div.className = "msg" + (m.nick === myNick ? " me" : "");
+    const b = document.createElement("b"); b.textContent = m.nick;
+    const s = document.createElement("small");
+    s.textContent = new Date(m.created_at).toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" });
+    const p = document.createElement("p"); p.textContent = m.text;
+    div.append(b, s, p);
+    box.appendChild(div);
+    lastId = Math.max(lastId, m.id);
+  });
+  if (list.length || reset) box.scrollTop = box.scrollHeight;
+}
+async function poll() {
+  try {
+    const data = await api(`/api/chat/${encodeURIComponent(room)}?after=${lastId}`);
+    if (data.length) renderMessages(data, false);
+  } catch (e) {}
+}
+async function openRoom(code, title) {
+  room = code;
+  $("#chatTitle").textContent = title;
+  clearInterval(timer);
+  try {
+    const data = await api(`/api/chat/${encodeURIComponent(room)}?after=0`);
+    renderMessages(data, true);
+  } catch (e) { setStatus(e.message, false); }
+  timer = setInterval(poll, POLL_MS);
+}
+function showTab(which) {
+  const isGen = which === "general";
+  $("#tabGeneral").setAttribute("aria-selected", isGen);
+  $("#tabPrivate").setAttribute("aria-selected", !isGen);
+  $("#privatePanel").hidden = isGen;
+  if (isGen) openRoom(GENERAL, "الشات الجماعي");
+}
+$("#tabGeneral").addEventListener("click", () => showTab("general"));
+$("#tabPrivate").addEventListener("click", () => {
+  showTab("private");
+  if (room !== GENERAL) $("#chatTitle").textContent = "غرفة خاصة: " + room;
+});
+$("#nick").value = localStorage.getItem("kh_nick") || "";
+$("#saveNick").addEventListener("click", () => {
+  const n = $("#nick").value.trim();
+  if (n.length < 2) return setStatus("الاسم لازم يكون حرفين على الأقل", false);
+  localStorage.setItem("kh_nick", n);
+  setStatus("تم حفظ الاسم", true);
+});
+async function sendMessage() {
+  const nick = ($("#nick").value.trim() || localStorage.getItem("kh_nick") || loggedUser || "");
+  const text = $("#text").value.trim();
+  if (nick.length < 2) return setStatus("اكتب اسمك الأول أو ادخل بجوجل", false);
+  if (!text) return;
+  const btn = $("#send");
+  btn.disabled = true;
+  try {
+    localStorage.setItem("kh_nick", nick);
+    await api(`/api/chat/${encodeURIComponent(room)}`, { nick, text });
+    $("#text").value = "";
+    await poll();
+    setStatus("", true);
+  } catch (e) { setStatus(e.message, false); }
+  finally { btn.disabled = false; $("#text").focus(); }
+}
+$("#send").addEventListener("click", sendMessage);
+$("#text").addEventListener("keydown", e => { if (e.key === "Enter") sendMessage(); });
+$("#createRoom").addEventListener("click", async () => {
+  try {
+    const d = await api("/api/rooms", {});
+    $("#roomCode").textContent = d.code;
+    $("#roomInfo").classList.remove("hidden");
+    openRoom(d.code, "غرفة خاصة: " + d.code);
+    setStatus("اتعملت الغرفة. ابعت الكود لصحابك", true);
+  } catch (e) { setStatus(e.message, false); }
+});
+$("#joinRoom").addEventListener("click", async () => {
+  const code = $("#joinCode").value.trim().toUpperCase();
+  if (!/^[A-Z0-9]{6}$/.test(code)) return setStatus("الكود لازم يكون 6 حروف أو أرقام", false);
+  try {
+    await api(`/api/rooms/${code}/check`);
+    openRoom(code, "غرفة خاصة: " + code);
+    setStatus("دخلت الغرفة", true);
+  } catch (e) { setStatus(e.message, false); }
+});
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  $("#themeBtn").textContent = t === "dark" ? "☀️" : "🌙";
+}
+applyTheme(localStorage.getItem("kh_theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+$("#themeBtn").addEventListener("click", () => {
+  const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("kh_theme", t);
+  applyTheme(t);
+});
+fetch("/api/me").then(r=>r.json()).then(d=>{
+  if(d.logged){
+    loggedUser = d.name;
+    $("#nick").value = d.name;
+    localStorage.setItem("kh_nick", d.name);
+    $("#userBox").innerHTML = `<img src="${d.pic||""}" onerror="this.style.display='none'"><b>${d.name}</b><a href="/logout" class="btn" style="padding:6px 10px">خروج</a>`;
+  }
+});
+showTab("general");
+</script>
+</body>
+</html>
+"""
+
+@app.route("/")
+def home():
+    canonical = (SITE_URL + "/") if SITE_URL else None
+    return render_template_string(HOME_HTML, site=SITE, general=GENERAL_ROOM,
+                                  nick_len=MAX_NICK_LEN, msg_len=MAX_MSG_LEN,
+                                  canonical=canonical, google_on=google_enabled())
+
+@app.route("/healthz")
+def healthz():
+    return jsonify(ok=True)
+
+@app.route("/api/chat/<room>")
+def get_messages(room):
+    room = room.upper() if room != GENERAL_ROOM else room
+    if not re.fullmatch(r"[A-Z0-9]{6}|general", room):
+        return jsonify(error="غرفة غير صحيحة"), 400
+    if not room_exists(room):
+        return jsonify(error="الغرفة مش موجودة"), 404
+    try:
+        after = max(0, int(request.args.get("after", 0)))
+    except ValueError:
+        after = 0
+    rows = get_db().execute(
+        "SELECT id, nick, text, created_at FROM messages "
+        "WHERE room=? AND id>? ORDER BY id ASC LIMIT 100",
+        (room, after)).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@app.route("/api/chat/<room>", methods=["POST"])
+def send_message(room):
+    room = room.upper() if room != GENERAL_ROOM else room
+    if not re.fullmatch(r"[A-Z0-9]{6}|general", room):
+        return jsonify(error="غرفة غير صحيحة"), 400
+    if not rate_ok("msg:" + client_ip(), limit=20, window=60):
+        return jsonify(error="بتبعت رسايل كتير، استنى شوية"), 429
+    if not room_exists(room):
+        return jsonify(error="الغرفة مش موجودة"), 404
+    d = request.get_json(silent=True) or {}
+    if "user_email" in session:
+        nick = clean(session.get("user_name"), MAX_NICK_LEN)
+        email = session.get("user_email")
+    else:
+        nick = clean(d.get("nick"), MAX_NICK_LEN)
+        email = None
+    text = clean(d.get("text"), MAX_MSG_LEN)
+    if len(nick) < 2:
+        return jsonify(error="اكتب اسمك (حرفين على الأقل)"), 400
+    if not text:
+        return jsonify(error="الرسالة فاضية"), 400
+    db = get_db()
+    db.execute("INSERT INTO messages (room, nick, email, text, created_at) VALUES (?,?,?,?,?)",
+               (room, nick, email, text, now_iso()))
+    db.commit()
+    return jsonify(ok=True)
+
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+@app.route("/api/rooms", methods=["POST"])
+def create_room():
+    if not rate_ok("room:" + client_ip(), limit=5, window=300):
+        return jsonify(error="عملت غرف كتير، جرب بعد 5 دقايق"), 429
+    db = get_db()
+    for _ in range(10):
+        code = "".join(secrets.choice(ALPHABET) for _ in range(6))
+        try:
+            db.execute("INSERT INTO rooms (code, created_at) VALUES (?, ?)", (code, now_iso()))
+            db.commit()
+            return jsonify(code=code)
+        except sqlite3.IntegrityError:
+            continue
+    return jsonify(error="حصل خطأ، حاول تاني"), 500
+
+@app.route("/api/rooms/<code>/check")
+def check_room(code):
+    code = code.upper()
+    if not re.fullmatch(r"[A-Z0-9]{6}", code):
+        return jsonify(error="كود غير صحيح"), 400
+    if not rate_ok("check:" + client_ip(), limit=30, window=300):
+        return jsonify(error="محاولات كتير، جرب لاحقًا"), 429
+    if not room_exists(code):
+        return jsonify(error="الكود ده مش موجود"), 404
+    return jsonify(ok=True)
+
+init_db()
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
